@@ -17,18 +17,37 @@ manga. Everything is built from source, including Silo's own FFmpeg.
 | `packages.<system>.silo-web` | The web app on its own (Vite build), an input of `silo-server`. |
 | `nixosModules.default` | `services.silo`: server, api, transcode or proxy mode, with local PostgreSQL + pgvector, Redis and Meilisearch wired up. |
 | `overlays.default` | Adds the packages above to `pkgs`. |
+| `nixosConfigurations.test-vm` | Interactive QEMU VM running Silo with sample media, built on jimurrito/nixos-test-vm (see Quick try). |
 | `checks.<system>.nixos-*` | NixOS VM tests: an integrated server, and a server + declared transcode node. |
 
 Systems: `x86_64-linux`, `aarch64-linux`.
 
 ## Quick try
 
+The fastest way to see Silo is the interactive test VM, built on
+[jimurrito/nixos-test-vm](https://github.com/jimurrito/nixos-test-vm):
+
 ```sh
-nix build github:jimurrito/silo-nix          # or: nix build .
-./result/bin/silo                         # needs DATABASE_URL and SECRET_KEY
+nix run github:jimurrito/silo-nix#nixosConfigurations.test-vm.config.system.build.vm
+# or, with nixos-test-vm's CLI module installed:
+nixos-test-vm github:jimurrito/silo-nix#test-vm
 ```
 
-It's a server that wants PostgreSQL, so the NixOS module is the real way in.
+It boots headless into your terminal (quit with `qqq`, or `Ctrl+A X`) and
+runs Silo with PostgreSQL, Redis and Meilisearch. Ports 8080, 8096 and 13378
+are forwarded, so open <http://localhost:8080> on the host and complete
+onboarding. Add a library pointing at `/srv/media/movies` or `/srv/media/tv`:
+on first boot the VM generates a small sample library there (an SDR H.264
+film, an HDR10 HEVC film to exercise tone mapping, and a two-episode series).
+The VM's disk (`silo-test-vm.qcow2`) is created in the current directory;
+delete it for a fresh start.
+
+Just the binary:
+
+```sh
+nix build github:jimurrito/silo-nix
+./result/bin/silo                         # needs DATABASE_URL and SECRET_KEY
+```
 
 ## NixOS
 
