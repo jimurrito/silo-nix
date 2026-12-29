@@ -50,7 +50,8 @@ refresh_hash() {
   echo "  $attr: $got"
 }
 
-git add -N . 2>/dev/null || true
+# New files must be known to git for the flake to see them.
+git add -N pkgs/ 2>/dev/null || true
 refresh_hash silo-web.pnpmDeps "    hash" pkgs/silo-web.nix
 refresh_hash silo-server.goModules "  vendorHash" pkgs/silo-server.nix
 

@@ -205,6 +205,25 @@ nix flake check -L
 The script bumps the source pin and refreshes the pnpm and Go module hashes,
 and warns when upstream moves to a new silo-ffmpeg.
 
+### Automatically
+
+[`.forgejo/workflows/update-silo.yml`](.forgejo/workflows/update-silo.yml)
+does this weekly (Mondays 07:30 UTC) on the Forgejo `nixos` runner (or by hand from the Actions
+tab). When Silo publishes a new release it:
+
+1. runs `./update.sh`, and if the release needs a newer toolchain than the
+   pinned nixpkgs, updates the `nixpkgs` input and tries again;
+2. builds every package and the test VM;
+3. runs `nix flake check`, including the NixOS VM tests when the runner has
+   KVM;
+4. commits `silo: <old> -> <new>` to `main` only if all of that passes. The
+   push mirror then carries it to GitHub.
+
+A failed run leaves `main` untouched. A new silo-ffmpeg upstream shows up as a
+warning on the run; bump `pkgs/silo-ffmpeg.nix` by hand. If the automatic
+token may not push to `main`, add a Forgejo token with write access as the
+`RELEASE_TOKEN` secret.
+
 ## License
 
 The Nix expressions, module, tests and scripts in this repository are licensed

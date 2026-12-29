@@ -1,0 +1,141 @@
+#
+# Keeps the flake on the latest Silo release.
+#
+# Weekly (or by hand) this runs ./update.sh: if upstream has published a new
+# release it bumps the source pin and refreshes the pnpm and Go module hashes.
+# A release that needs a newer toolchain (Silo tracks the newest Go) fails to
+# hash against the pinned nixpkgs; the job then updates the nixpkgs input and
+# tries once more. The result is built and, where the runner has KVM, the
+# NixOS VM tests run. Only if all of that passes is the bump committed to main
+# (and from there pushed to GitHub by the repository's push mirror).
+#
+# Repository settings it reads:
+#   secrets.RELEASE_TOKEN   optional; a Forgejo token with repo write access,
+#                           used instead of the automatic token if that one
+#                           may not push to main.
+#
+name: update-silo
+
+on:
+  schedule:
+    - cron: "30 7 * * 1" # Mondays 07:30 UTC
+  workflow_dispatch: # allow manual runs from the Actions tab
+
+concurrency:
+  group: update-silo
+  cancel-in-progress: false
+
+jobs:
+  update:
+    # Runs directly on the NixOS runner host (label "nixos", host executor),
+    # using the host's nix daemon and store, so builds are cached between
+    # runs. Every tool comes from a nix shell and checkout is a plain git
+    # clone (no JS actions), so the host only needs `nix` on its PATH.
+    runs-on: nixos
+    defaults:
+      run:
+        shell: nix shell nixpkgs#bash nixpkgs#coreutils nixpkgs#git nixpkgs#curl nixpkgs#jq nixpkgs#gnused nixpkgs#gnugrep --command bash -e {0}
+        working-directory: repo
+    env:
+      NIX_CONFIG: |
+        experimental-features = nix-command flakes
+        accept-flake-config = false
+      TOKEN: ${{ secrets.RELEASE_TOKEN || secrets.GITHUB_TOKEN }}
+    steps:
+      # Plain git clone instead of actions/checkout, which would need node.
+      # Auth uses a basic-auth header so the token never lands in the remote
+      # URL or .git/config.
+      - name: Checkout
+        working-directory: ${{ github.workspace }}
+        run: |
+          rm -rf repo
+          auth=$(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)
+          git -c http.extraHeader="Authorization: basic $auth" \
+            clone --branch main --depth 1 \
+            "${{ github.server_url }}/${{ github.repository }}.git" repo
+
+      - name: Check for a new release
+        run: |
+          current=$(sed -n 's/^  version = "\(.*\)";/\1/p' pkgs/silo-source.nix)
+          latest=$(curl -fsSL https://api.github.com/repos/Silo-Server/silo-server/releases/latest | jq -r .tag_name)
+          latest=${latest#v}
+          echo "Pinned: $current, latest release: $latest"
+          echo "CURRENT=$current" >> "$GITHUB_ENV"
+          echo "LATEST=$latest" >> "$GITHUB_ENV"
+          if [ "$current" = "$latest" ]; then
+            echo "UPDATE=false" >> "$GITHUB_ENV"
+            echo "Already up to date."
+          else
+            echo "UPDATE=true" >> "$GITHUB_ENV"
+          fi
+
+      - name: Update Silo
+        if: env.UPDATE == 'true'
+        run: |
+          # Without pipefail, tee would hide update.sh failing.
+          set -o pipefail
+          log=$(mktemp)
+          if ./update.sh "v$LATEST" 2>&1 | tee "$log"; then
+            echo "NIXPKGS_BUMPED=false" >> "$GITHUB_ENV"
+          else
+            echo "::warning::update.sh failed against the pinned nixpkgs; retrying with an updated nixpkgs input"
+            nix flake update nixpkgs
+            FORCE=1 ./update.sh "v$LATEST" 2>&1 | tee "$log"
+            echo "NIXPKGS_BUMPED=true" >> "$GITHUB_ENV"
+          fi
+          # update.sh warns when upstream moved to a new silo-ffmpeg, which is
+          # bumped by hand; surface it on the run.
+          if grep -q 'upstream now ships silo-ffmpeg' "$log"; then
+            echo "::warning::$(grep 'upstream now ships silo-ffmpeg' "$log")"
+          fi
+          rm -f "$log"
+          git --no-pager diff --stat
+
+      - name: Build packages
+        if: env.UPDATE == 'true'
+        run: |
+          nix build --no-link --print-build-logs \
+            .#silo-web .#silo-server .#silo-node .#silo-ffmpeg \
+            .#nixosConfigurations.test-vm.config.system.build.vm
+
+      - name: Run NixOS VM tests
+        if: env.UPDATE == 'true'
+        run: |
+          if [ ! -w /dev/kvm ]; then
+            echo "::warning::no usable /dev/kvm on this runner; skipping the NixOS VM tests"
+            exit 0
+          fi
+          nix flake check --print-build-logs
+
+      - name: Commit and push
+        if: env.UPDATE == 'true'
+        run: |
+          if git diff --quiet; then
+            echo "Nothing changed, nothing to commit."
+            exit 0
+          fi
+          git config user.name "forgejo-actions"
+          git config user.email "forgejo-actions@noreply.localhost"
+          msg=$(mktemp)
+          {
+            echo "silo: $CURRENT -> $LATEST"
+            echo
+            echo "https://github.com/Silo-Server/silo-server/releases/tag/v$LATEST"
+            if [ "$NIXPKGS_BUMPED" = "true" ]; then
+              echo
+              echo "Also updates the nixpkgs input: the release did not build against the previous pin."
+            fi
+            echo
+            echo "Automated by .forgejo/workflows/update-silo.yml."
+          } > "$msg"
+          # Only what update.sh and the nixpkgs fallback touch.
+          git add flake.lock pkgs/
+          git commit -F "$msg"
+          rm -f "$msg"
+          auth=$(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)
+          git -c http.extraHeader="Authorization: basic $auth" push origin HEAD:main
+
+      - name: Clean up
+        if: always()
+        working-directory: ${{ github.workspace }}
+        run: rm -rf repo
